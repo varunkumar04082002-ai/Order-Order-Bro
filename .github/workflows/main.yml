@@ -258,6 +258,8 @@ jobs:
             }
 
             private void openPdf(String pdfUrl) {
+              // WebView APIs must only be accessed on the Android UI thread.
+              final String userAgent = webView.getSettings().getUserAgentString();
               Toast.makeText(this, "Loading court order PDF…", Toast.LENGTH_SHORT).show();
               executor.execute(() -> {
                 File file = null;
@@ -268,7 +270,7 @@ jobs:
                   connection.setConnectTimeout(20000);
                   connection.setReadTimeout(30000);
                   connection.setInstanceFollowRedirects(true);
-                  connection.setRequestProperty("User-Agent", webView.getSettings().getUserAgentString());
+                  connection.setRequestProperty("User-Agent", userAgent);
                   String cookie = CookieManager.getInstance().getCookie(pdfUrl);
                   if (cookie != null) connection.setRequestProperty("Cookie", cookie);
                   connection.setRequestProperty("Referer", "https://services.ecourts.gov.in/");
