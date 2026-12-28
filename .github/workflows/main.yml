@@ -29,7 +29,7 @@ jobs:
       - name: Prepare app files
         run: |
           mkdir -p www
-          cp Briefcase_Hearing-Timeline_Next-Step-Edit_SDM-1.html www/index.html
+          cp a.html www/index.html
           cat > package.json <<'EOF'
           {
             "name": "order-order-bro",
