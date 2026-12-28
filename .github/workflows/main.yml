@@ -128,25 +128,48 @@ jobs:
           package com.briefcase.lawmanager;
 
           import android.app.Activity;
+          import android.app.AlertDialog;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.graphics.Bitmap;
+          import android.graphics.Color;
+          import android.graphics.pdf.PdfRenderer;
+          import android.net.Uri;
           import android.os.Bundle;
+          import android.os.ParcelFileDescriptor;
           import android.webkit.CookieManager;
           import android.webkit.WebChromeClient;
+          import android.webkit.WebResourceRequest;
           import android.webkit.WebSettings;
           import android.webkit.WebView;
           import android.webkit.WebViewClient;
+          import android.view.View;
           import android.view.ViewGroup;
+          import android.widget.Button;
           import android.widget.FrameLayout;
+          import android.widget.ImageView;
+          import android.widget.LinearLayout;
+          import android.widget.TextView;
+          import android.widget.Toast;
+          import java.io.File;
+          import java.io.FileOutputStream;
+          import java.io.InputStream;
+          import java.net.HttpURLConnection;
+          import java.net.URL;
+          import java.util.concurrent.ExecutorService;
+          import java.util.concurrent.Executors;
 
           public class EcourtsActivity extends Activity {
             private WebView webView;
+            private FrameLayout root;
+            private final ExecutorService executor = Executors.newSingleThreadExecutor();
 
             @Override
             protected void onCreate(Bundle savedInstanceState) {
               super.onCreate(savedInstanceState);
-              getWindow().setStatusBarColor(android.graphics.Color.rgb(10, 18, 28));
-              getWindow().setNavigationBarColor(android.graphics.Color.rgb(10, 18, 28));
-
-              FrameLayout root = new FrameLayout(this);
+              getWindow().setStatusBarColor(Color.rgb(10, 18, 28));
+              getWindow().setNavigationBarColor(Color.rgb(10, 18, 28));
+              root = new FrameLayout(this);
               webView = new WebView(this);
               root.addView(webView, new FrameLayout.LayoutParams(
                   ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
@@ -157,16 +180,64 @@ jobs:
               settings.setDomStorageEnabled(true);
               settings.setDatabaseEnabled(true);
               settings.setLoadsImagesAutomatically(true);
-              settings.setJavaScriptCanOpenWindowsAutomatically(false);
-              settings.setSupportMultipleWindows(false);
+              settings.setJavaScriptCanOpenWindowsAutomatically(true);
+              settings.setSupportMultipleWindows(true);
               settings.setAllowFileAccess(false);
               settings.setAllowContentAccess(true);
               CookieManager cookies = CookieManager.getInstance();
               cookies.setAcceptCookie(true);
               cookies.setAcceptThirdPartyCookies(webView, true);
 
-              webView.setWebViewClient(new WebViewClient());
-              webView.setWebChromeClient(new WebChromeClient());
+              webView.setWebViewClient(new WebViewClient() {
+                @Override
+                public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                  String url = request.getUrl().toString();
+                  if (isOrderPdf(url)) { openPdf(url); return true; }
+                  return false;
+                }
+                @Override
+                public boolean shouldOverrideUrlLoading(WebView view, String url) {
+                  if (isOrderPdf(url)) { openPdf(url); return true; }
+                  return false;
+                }
+              });
+
+              webView.setWebChromeClient(new WebChromeClient() {
+                @Override
+                public boolean onCreateWindow(WebView view, boolean isDialog, boolean isUserGesture,
+                                              android.os.Message resultMsg) {
+                  WebView popup = new WebView(EcourtsActivity.this);
+                  WebSettings popupSettings = popup.getSettings();
+                  popupSettings.setJavaScriptEnabled(true);
+                  popupSettings.setDomStorageEnabled(true);
+                  popupSettings.setJavaScriptCanOpenWindowsAutomatically(true);
+                  popupSettings.setSupportMultipleWindows(true);
+                  popup.setWebViewClient(new WebViewClient() {
+                    private boolean route(String url) {
+                      if (isOrderPdf(url)) openPdf(url);
+                      else if (url != null && url.startsWith("https://services.ecourts.gov.in/")) {
+                        webView.loadUrl(url);
+                      } else if (url != null && url.startsWith("https://")) {
+                        webView.loadUrl(url);
+                      }
+                      popup.post(() -> popup.destroy());
+                      return true;
+                    }
+                    @Override
+                    public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest r) {
+                      return route(r.getUrl().toString());
+                    }
+                    @Override
+                    public boolean shouldOverrideUrlLoading(WebView v, String url) {
+                      return route(url);
+                    }
+                  });
+                  WebView.WebViewTransport transport = (WebView.WebViewTransport) resultMsg.obj;
+                  transport.setWebView(popup);
+                  resultMsg.sendToTarget();
+                  return true;
+                }
+              });
 
               String url = getIntent().getStringExtra("url");
               if (url == null || !url.startsWith("https://services.ecourts.gov.in/")) {
@@ -174,6 +245,56 @@ jobs:
                 return;
               }
               webView.loadUrl(url);
+            }
+
+            private boolean isOrderPdf(String url) {
+              if (url == null) return false;
+              try {
+                Uri uri = Uri.parse(url);
+                return "https".equalsIgnoreCase(uri.getScheme())
+                    && "services.ecourts.gov.in".equalsIgnoreCase(uri.getHost())
+                    && uri.getPath() != null && uri.getPath().toLowerCase().endsWith(".pdf");
+              } catch (Exception e) { return false; }
+            }
+
+            private void openPdf(String pdfUrl) {
+              Toast.makeText(this, "Loading court order PDF…", Toast.LENGTH_SHORT).show();
+              executor.execute(() -> {
+                File file = null;
+                HttpURLConnection connection = null;
+                try {
+                  URL url = new URL(pdfUrl);
+                  connection = (HttpURLConnection) url.openConnection();
+                  connection.setConnectTimeout(20000);
+                  connection.setReadTimeout(30000);
+                  connection.setInstanceFollowRedirects(true);
+                  connection.setRequestProperty("User-Agent", webView.getSettings().getUserAgentString());
+                  String cookie = CookieManager.getInstance().getCookie(pdfUrl);
+                  if (cookie != null) connection.setRequestProperty("Cookie", cookie);
+                  connection.setRequestProperty("Referer", "https://services.ecourts.gov.in/");
+                  int status = connection.getResponseCode();
+                  if (status < 200 || status >= 300) throw new Exception("Server returned " + status);
+                  file = File.createTempFile("ecourts-order-", ".pdf", getCacheDir());
+                  try (InputStream in = connection.getInputStream();
+                       FileOutputStream out = new FileOutputStream(file)) {
+                    byte[] buffer = new byte[8192];
+                    int count;
+                    while ((count = in.read(buffer)) != -1) out.write(buffer, 0, count);
+                  }
+                  if (file.length() < 100) throw new Exception("The PDF response was empty.");
+                  Intent intent = new Intent(EcourtsActivity.this, EcourtsPdfActivity.class);
+                  intent.putExtra("pdf_path", file.getAbsolutePath());
+                  runOnUiThread(() -> startActivity(intent));
+                } catch (Exception e) {
+                  if (file != null) file.delete();
+                  runOnUiThread(() -> new AlertDialog.Builder(EcourtsActivity.this)
+                      .setTitle("Unable to open order")
+                      .setMessage("Briefcase could not load this PDF. Please check your connection and try again.\n\n" + e.getMessage())
+                      .setPositiveButton("OK", null).show());
+                } finally {
+                  if (connection != null) connection.disconnect();
+                }
+              });
             }
 
             @Override
@@ -184,6 +305,7 @@ jobs:
 
             @Override
             protected void onDestroy() {
+              executor.shutdownNow();
               if (webView != null) {
                 webView.stopLoading();
                 webView.destroy();
@@ -194,13 +316,113 @@ jobs:
           }
           JAVA
 
+          cat > android/app/src/main/java/com/briefcase/lawmanager/EcourtsPdfActivity.java <<'JAVA'
+          package com.briefcase.lawmanager;
+
+          import android.app.Activity;
+          import android.graphics.Bitmap;
+          import android.graphics.Color;
+          import android.graphics.pdf.PdfRenderer;
+          import android.os.Bundle;
+          import android.os.ParcelFileDescriptor;
+          import android.view.Gravity;
+          import android.view.View;
+          import android.widget.Button;
+          import android.widget.ImageView;
+          import android.widget.LinearLayout;
+          import android.widget.TextView;
+          import java.io.File;
+          import java.io.IOException;
+
+          public class EcourtsPdfActivity extends Activity {
+            private PdfRenderer renderer;
+            private ParcelFileDescriptor descriptor;
+            private ImageView pageImage;
+            private TextView pageLabel;
+            private int pageIndex = 0;
+            private File pdfFile;
+
+            @Override
+            protected void onCreate(Bundle savedInstanceState) {
+              super.onCreate(savedInstanceState);
+              getWindow().setStatusBarColor(Color.rgb(10, 18, 28));
+              getWindow().setNavigationBarColor(Color.rgb(10, 18, 28));
+              try {
+                String path = getIntent().getStringExtra("pdf_path");
+                if (path == null) throw new IOException("PDF file not found");
+                pdfFile = new File(path);
+                descriptor = ParcelFileDescriptor.open(pdfFile, ParcelFileDescriptor.MODE_READ_ONLY);
+                renderer = new PdfRenderer(descriptor);
+              } catch (Exception e) {
+                finish();
+                return;
+              }
+
+              LinearLayout root = new LinearLayout(this);
+              root.setOrientation(LinearLayout.VERTICAL);
+              root.setBackgroundColor(Color.rgb(245, 246, 250));
+              LinearLayout toolbar = new LinearLayout(this);
+              toolbar.setGravity(Gravity.CENTER_VERTICAL);
+              toolbar.setPadding(10, 8, 10, 8);
+              toolbar.setBackgroundColor(Color.rgb(18, 31, 55));
+              Button close = new Button(this);
+              close.setText("Close");
+              close.setOnClickListener(v -> finish());
+              pageLabel = new TextView(this);
+              pageLabel.setTextColor(Color.WHITE);
+              pageLabel.setPadding(12, 0, 12, 0);
+              toolbar.addView(close);
+              toolbar.addView(pageLabel, new LinearLayout.LayoutParams(0, -2, 1));
+              Button prev = new Button(this);
+              prev.setText("‹");
+              prev.setOnClickListener(v -> { if (pageIndex > 0) { pageIndex--; showPage(); } });
+              Button next = new Button(this);
+              next.setText("›");
+              next.setOnClickListener(v -> { if (renderer != null && pageIndex < renderer.getPageCount()-1) { pageIndex++; showPage(); } });
+              toolbar.addView(prev);
+              toolbar.addView(next);
+              root.addView(toolbar);
+              pageImage = new ImageView(this);
+              pageImage.setAdjustViewBounds(true);
+              pageImage.setScaleType(ImageView.ScaleType.FIT_CENTER);
+              pageImage.setPadding(8, 8, 8, 8);
+              root.addView(pageImage, new LinearLayout.LayoutParams(-1, 0, 1));
+              setContentView(root);
+              showPage();
+            }
+
+            private void showPage() {
+              if (renderer == null || pageImage == null) return;
+              PdfRenderer.Page page = renderer.openPage(pageIndex);
+              int width = Math.max(1, getResources().getDisplayMetrics().widthPixels - 32);
+              int height = Math.max(1, (int)(width * (page.getHeight() / (float)page.getWidth())));
+              Bitmap bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
+              bitmap.eraseColor(Color.WHITE);
+              page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY);
+              page.close();
+              pageImage.setImageBitmap(bitmap);
+              pageLabel.setText("Court order  ·  Page " + (pageIndex + 1) + " of " + renderer.getPageCount());
+            }
+
+            @Override
+            protected void onDestroy() {
+              try { if (renderer != null) renderer.close(); } catch (Exception ignored) {}
+              try { if (descriptor != null) descriptor.close(); } catch (Exception ignored) {}
+              if (pdfFile != null) pdfFile.delete();
+              super.onDestroy();
+            }
+          }
+          JAVA
           python3 - <<'PY'
           from pathlib import Path
           p = Path("android/app/src/main/AndroidManifest.xml")
           s = p.read_text()
-          activity = '        <activity android:name="com.briefcase.lawmanager.EcourtsActivity" android:exported="false" android:configChanges="keyboard|keyboardHidden|orientation|screenSize" />\n'
+          activity = ('        <activity android:name="com.briefcase.lawmanager.EcourtsActivity" android:exported="false" android:configChanges="keyboard|keyboardHidden|orientation|screenSize" />\n'
+                      '        <activity android:name="com.briefcase.lawmanager.EcourtsPdfActivity" android:exported="false" android:configChanges="keyboard|keyboardHidden|orientation|screenSize" />\n')
           if "com.briefcase.lawmanager.EcourtsActivity" not in s:
               s = s.replace("</application>", activity + "    </application>")
+          elif "com.briefcase.lawmanager.EcourtsPdfActivity" not in s:
+              s = s.replace("</application>", '        <activity android:name="com.briefcase.lawmanager.EcourtsPdfActivity" android:exported="false" android:configChanges="keyboard|keyboardHidden|orientation|screenSize" />\n    </application>')
           if 'android.permission.INTERNET' not in s:
               s = s.replace("<manifest", '<manifest')
               s = s.replace("    <application", '    <uses-permission android:name="android.permission.INTERNET" />\n    <application', 1)
